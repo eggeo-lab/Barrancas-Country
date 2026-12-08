@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LOTS, ROAD_PATHS, PLAN_TRANSFORM } from '../../data/masterplan';
 import aerialBg from '../../assets/images/masterplan-aerial.jpg';
 import { STATUS_META, fmtArea } from './statusUtils';
@@ -6,14 +6,22 @@ import { STATUS_META, fmtArea } from './statusUtils';
 const CANVAS = { x: 0, y: 0, w: 1600, h: 950 };
 const MOVE_THRESHOLD = 4; // px de tolerancia antes de considerar que fue un arrastre, no un tap
 const MIN_W = 400; // ancho mínimo del viewBox (zoom máximo)
+const ASPECT = CANVAS.h / CANVAS.w;
+const EASE = 0.2; // fracción del camino que recorre la animación por frame (más alto = más rápido)
+const WHEEL_SPEED = 0.0025; // sensibilidad de Ctrl + rueda / pellizco en touchpad
 
 export default function MasterplanMap({ statuses, activeFilter, selected, onSelect }) {
   const [vb, setVb] = useState({ ...CANVAS });
   const [tooltip, setTooltip] = useState(null);
+  const [wheelHint, setWheelHint] = useState(null); // texto del aviso "Ctrl + rueda"
   const viewportRef = useRef(null);
   const dragState = useRef(null);
   const pointers = useRef(new Map()); // dedos/punteros activos: pointerId -> {x, y}
   const pinchState = useRef(null);
+  const vbRef = useRef(vb); // vista actual, legible desde el loop de animación
+  const targetRef = useRef(null); // vista hacia la que se está animando
+  const rafRef = useRef(0);
+  const hintTimer = useRef(0);
 
   const clampVB = useCallback((box) => {
     const w = Math.min(box.w, CANVAS.w);
@@ -28,28 +36,103 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
     };
   }, []);
 
-  const zoom = useCallback((factor) => {
-    setVb((prev) => {
-      const nw = Math.max(MIN_W, Math.min(CANVAS.w, prev.w * factor));
-      const nh = nw * (950 / 1600);
-      const px = prev.x + prev.w / 2;
-      const py = prev.y + prev.h / 2;
-      return clampVB({
-        x: px - (px - prev.x) * (nw / prev.w),
-        y: py - (py - prev.y) * (nh / prev.h),
-        w: nw,
-        h: nh,
-      });
-    });
-  }, [clampVB]);
+  // Fija la vista al instante (arrastre y pinch, que siguen al dedo/mouse).
+  const applyVb = useCallback((box) => {
+    vbRef.current = box;
+    setVb(box);
+  }, []);
 
-  const resetView = () => setVb({ ...CANVAS });
+  const stopAnimation = useCallback(() => {
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = 0;
+    targetRef.current = null;
+  }, []);
+
+  // Zoom suave: cada frame la vista recorre una fracción del camino hacia el destino
+  // (frena al llegar). Si llegan más pasos de rueda en el medio, solo cambia el destino,
+  // así varios pasos seguidos se ven como un único movimiento continuo.
+  const step = useCallback(() => {
+    function tick() {
+      const cur = vbRef.current;
+      const t = targetRef.current;
+      if (!t) return;
+      if (Math.abs(t.w - cur.w) < 0.5 && Math.abs(t.x - cur.x) < 0.5 && Math.abs(t.y - cur.y) < 0.5) {
+        applyVb(t);
+        rafRef.current = 0;
+        targetRef.current = null;
+        return;
+      }
+      const w = cur.w + (t.w - cur.w) * EASE;
+      applyVb({
+        x: cur.x + (t.x - cur.x) * EASE,
+        y: cur.y + (t.y - cur.y) * EASE,
+        w,
+        h: w * ASPECT,
+      });
+      rafRef.current = requestAnimationFrame(tick);
+    }
+    tick();
+  }, [applyVb]);
+
+  const animateTo = useCallback(
+    (box) => {
+      targetRef.current = clampVB(box);
+      if (!rafRef.current) rafRef.current = requestAnimationFrame(step);
+    },
+    [clampVB, step]
+  );
+
+  // Zoom manteniendo fijo el punto del plano que está en (fx, fy), en fracciones
+  // del ancho/alto visible (0.5, 0.5 = centro). factor < 1 acerca, > 1 aleja.
+  const zoomAt = useCallback(
+    (factor, fx = 0.5, fy = 0.5) => {
+      const base = targetRef.current ?? vbRef.current;
+      const nw = Math.max(MIN_W, Math.min(CANVAS.w, base.w * factor));
+      const px = base.x + fx * base.w;
+      const py = base.y + fy * base.h;
+      animateTo({ x: px - fx * nw, y: py - fy * nw * ASPECT, w: nw, h: nw * ASPECT });
+    },
+    [animateTo]
+  );
+
+  const zoom = (factor) => zoomAt(factor);
+  const resetView = () => animateTo({ ...CANVAS });
+
+  // Ctrl/⌘ + rueda (y el pellizco del touchpad, que llega como Ctrl + rueda) hace zoom
+  // sobre el cursor. La rueda sola sigue scrolleando la página y muestra un aviso.
+  // Listener nativo porque React registra "wheel" como pasivo y no deja preventDefault.
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      if (!e.ctrlKey && !e.metaKey) {
+        const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+        setWheelHint(`Usá ${isMac ? '⌘' : 'Ctrl'} + rueda del mouse para acercar o alejar`);
+        clearTimeout(hintTimer.current);
+        hintTimer.current = setTimeout(() => setWheelHint(null), 1500);
+        return;
+      }
+      e.preventDefault();
+      setWheelHint(null);
+      const rect = el.getBoundingClientRect();
+      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY; // líneas → px
+      const factor = Math.min(2, Math.max(0.5, Math.exp(delta * WHEEL_SPEED)));
+      zoomAt(factor, (e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      clearTimeout(hintTimer.current);
+      cancelAnimationFrame(rafRef.current);
+    };
+  }, [zoomAt]);
 
   // Selección resuelta a partir del elemento donde arrancó el gesto (pointerdown),
   // no del evento "click" del navegador: al usar setPointerCapture para poder
   // arrastrar el mapa, el click posterior puede quedar retargeteado al
   // contenedor y perderse el lote específico que se tocó.
   const onPointerDown = (e) => {
+    stopAnimation(); // si el usuario agarra el plano, manda el gesto sobre la animación
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     e.currentTarget.setPointerCapture(e.pointerId);
 
@@ -59,7 +142,7 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
       const rect = viewportRef.current.getBoundingClientRect();
       const midX = (a.x + b.x) / 2 - rect.left;
       const midY = (a.y + b.y) / 2 - rect.top;
-      const start = vb;
+      const start = vbRef.current;
       pinchState.current = {
         dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
         vb: { ...start },
@@ -77,7 +160,7 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
     dragState.current = {
       startX: e.clientX,
       startY: e.clientY,
-      vb: { ...vb },
+      vb: { ...vbRef.current },
       moved: false,
       lotId: lotEl ? lotEl.getAttribute('data-lot-id') : null,
     };
@@ -96,10 +179,10 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
       const p = pinchState.current;
       const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
       const nw = Math.max(MIN_W, Math.min(CANVAS.w, p.vb.w * (p.dist / dist)));
-      const nh = nw * (CANVAS.h / CANVAS.w);
+      const nh = nw * ASPECT;
       const midX = (a.x + b.x) / 2 - rect.left;
       const midY = (a.y + b.y) / 2 - rect.top;
-      setVb(
+      applyVb(
         clampVB({
           x: p.px - (midX / rect.width) * nw,
           y: p.py - (midY / rect.height) * nh,
@@ -119,7 +202,7 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
       if (dragState.current.moved) {
         const rect = viewportRef.current.getBoundingClientRect();
         const scale = dragState.current.vb.w / rect.width;
-        setVb(
+        applyVb(
           clampVB({
             x: dragState.current.vb.x - dx * scale,
             y: dragState.current.vb.y - dy * scale,
@@ -149,7 +232,7 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
         // Si queda un dedo apoyado, sigue arrastrando desde la vista actual (sin saltos y sin seleccionar).
         const rest = [...pointers.current.values()][0];
         dragState.current = rest
-          ? { startX: rest.x, startY: rest.y, vb: { ...vb }, moved: true, lotId: null }
+          ? { startX: rest.x, startY: rest.y, vb: { ...vbRef.current }, moved: true, lotId: null }
           : null;
       }
       return;
@@ -283,15 +366,26 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
         </div>
       )}
 
-      {/* Controles de zoom — solo mobile, como alternativa al pinch-to-zoom con dos dedos.
-          Reutilizan zoom()/resetView(), que ya manejan el paneo por drag/touch. */}
-      <div className="sm:hidden absolute bottom-3 right-3 z-20 flex flex-col gap-2">
+      {/* Aviso cuando se usa la rueda sin Ctrl/⌘ (la página sigue scrolleando normal). */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-forest-dark/50 transition-opacity duration-300 ${
+          wheelHint ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
+        <p className="rounded-full bg-forest-dark/95 border border-gold/30 px-5 py-2.5 text-sm text-cream shadow-lg">
+          {wheelHint}
+        </p>
+      </div>
+
+      {/* Controles de zoom (mobile y PC). Animan la vista con zoom()/resetView(). */}
+      <div className="absolute bottom-3 right-3 z-20 flex flex-col gap-2">
         <button
           type="button"
           onPointerDown={(e) => e.stopPropagation()}
           onClick={() => zoom(1 / 1.4)}
           aria-label="Acercar plano"
-          className="w-10 h-10 rounded-full bg-forest-dark/95 border border-gold/40 text-cream text-lg leading-none flex items-center justify-center shadow-lg active:bg-forest"
+          className="cursor-pointer w-10 h-10 rounded-full bg-forest-dark/95 border border-gold/40 text-cream text-lg leading-none flex items-center justify-center shadow-lg hover:border-gold active:bg-forest"
         >
           +
         </button>
@@ -300,7 +394,7 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
           onPointerDown={(e) => e.stopPropagation()}
           onClick={() => zoom(1.4)}
           aria-label="Alejar plano"
-          className="w-10 h-10 rounded-full bg-forest-dark/95 border border-gold/40 text-cream text-lg leading-none flex items-center justify-center shadow-lg active:bg-forest"
+          className="cursor-pointer w-10 h-10 rounded-full bg-forest-dark/95 border border-gold/40 text-cream text-lg leading-none flex items-center justify-center shadow-lg hover:border-gold active:bg-forest"
         >
           −
         </button>
@@ -309,7 +403,7 @@ export default function MasterplanMap({ statuses, activeFilter, selected, onSele
           onPointerDown={(e) => e.stopPropagation()}
           onClick={resetView}
           aria-label="Restablecer zoom"
-          className="w-10 h-10 rounded-full bg-forest-dark/95 border border-gold/40 text-cream text-[10px] tracking-wide flex items-center justify-center shadow-lg active:bg-forest"
+          className="cursor-pointer w-10 h-10 rounded-full bg-forest-dark/95 border border-gold/40 text-cream text-[10px] tracking-wide flex items-center justify-center shadow-lg hover:border-gold active:bg-forest"
         >
           100%
         </button>
